@@ -1,0 +1,47 @@
+{
+  "name": "@local/turn-chime",
+  "version": "1.4.1",
+  "description": "Play a macOS chime when a DeepSeek Harness conversation turn finishes, with sound, volume and delay editable in the plugin settings.",
+  "type": "module",
+  "main": "index.js",
+  "license": "MIT",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "macos",
+    "notification",
+    "chime"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*": "./locale/*",
+    "./icon": "./icon.svg",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "README.md",
+    "docs",
+    "locale",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true
+    }
+  },
+  "author": "bigu23",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bigu23/turn-chime-mac.git"
+  },
+  "homepage": "https://github.com/bigu23/turn-chime-mac"
+}

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" width="36" height="36" fill="none" role="img" aria-label="Turn Chime">
+  <circle cx="18" cy="6.6" r="2.4" fill="#E2891F" stroke="#A96410" stroke-width="1.6"/>
+  <path d="M18 8.8c-4.9 0-8.7 3.9-8.7 8.8v4.5l-1.8 2.8c-.5.8.1 1.9 1 1.9h19c.9 0 1.5-1.1 1-1.9l-1.8-2.8v-4.5c0-4.9-3.8-8.8-8.7-8.8Z" fill="#E2891F" stroke="#A96410" stroke-width="2" stroke-linejoin="round"/>
+  <circle cx="18" cy="29.2" r="1.8" fill="#A96410"/>
+  <path d="M4.6 18.4c-1.5 2.8-1.5 6.4 0 9.2" stroke="#2E7D72" stroke-width="2.4" stroke-linecap="round"/>
+  <path d="M31.4 18.4c1.5 2.8 1.5 6.4 0 9.2" stroke="#2E7D72" stroke-width="2.4" stroke-linecap="round"/>
+</svg>

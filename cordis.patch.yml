@@ -1,0 +1,4 @@
+# turn-chime — plays a short chime when a conversation turn finishes.
+- insert:
+    - id: turn-chime
+      name: '@local/turn-chime'
