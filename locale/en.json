@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Task Completion Chime for Mac",
-    "description": "Plays a macOS chime when a conversation turn finishes, so you hear a reply land even from another window. Change the sound, volume and gap in sidebar Plugins → Installed, with a preview; changes apply immediately. Subagent turns and turns you abort, or that get blocked, stay silent."
+    "description": "Plays a macOS chime when a conversation turn finishes, so you hear a reply land even from another window. Change the sound, volume and gap in sidebar Plugins → Installed, with a preview; changes apply immediately. Subagent turns, turns you abort or that get blocked, and turns whose background jobs are still running stay silent."
   }
 }

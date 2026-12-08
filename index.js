@@ -22,6 +22,15 @@ export const name = 'turn-chime'
 
 const SYSTEM_SOUND_DIR = '/System/Library/Sounds'
 
+/**
+ * How long to wait after a turn ends before chiming. A turn can end while a
+ * background job it started is still running; the harness wakes the agent when
+ * that job settles, so the conversation is not really over yet. Waiting a
+ * moment also means a chime never lands while the reply is still being painted,
+ * and a follow-up turn (queued input, job wake-up) cancels it entirely.
+ */
+const SETTLE_MS = 800
+
 /** macOS system sounds offered by the settings form. */
 export const SOUNDS = [
   'Basso', 'Blow', 'Bottle', 'Frog', 'Funk', 'Glass', 'Hero',
@@ -128,6 +137,71 @@ export function createTurnChime(config = {}, deps = {}) {
   const spawnFn = deps.spawn ?? spawn
   const fileExists = deps.existsSync ?? existsSync
   const now = deps.now ?? Date.now
+  const setTimer = deps.setTimeout ?? setTimeout
+  const clearTimer = deps.clearTimeout ?? clearTimeout
+  const settleMs = Number.isFinite(deps.settleMs) ? deps.settleMs : SETTLE_MS
+
+  /** Background jobs still running per session; a turn that ends under one of
+   *  them is not the end of the conversation. */
+  const jobs = new Map()
+  /** Pending chimes per session, cancelled when a new turn starts. */
+  const pending = new Map()
+
+  const sessionId = (session) => session?.header?.id
+
+  /**
+   * Track job lifecycle events. Returns true when the event was a job event.
+   * Sessions are filtered by the job's owner, which is the session id, because
+   * the listener receives events from every session.
+   */
+  function trackJob(session, event) {
+    if (event.type !== 'job/registered' && event.type !== 'job/settled') return false
+    const data = event.data ?? {}
+    const owner = typeof data.owner === 'string' && data.owner.length > 0 ? data.owner : sessionId(session)
+    if (!owner) return true
+    if (event.type === 'job/registered') {
+      let running = jobs.get(owner)
+      if (!running) {
+        running = new Map()
+        jobs.set(owner, running)
+      }
+      running.set(data.jobId ?? `job-${running.size}`, data.startedAt ?? now())
+    } else {
+      const running = jobs.get(owner)
+      if (running) {
+        running.delete(data.jobId)
+        if (running.size === 0) jobs.delete(owner)
+      }
+    }
+    return true
+  }
+
+  function outstanding(owner) {
+    return owner ? jobs.get(owner)?.size ?? 0 : 0
+  }
+
+  function cancelPending(owner) {
+    if (!owner) return
+    const timer = pending.get(owner)
+    if (timer !== undefined) {
+      clearTimer(timer)
+      pending.delete(owner)
+    }
+  }
+
+  function schedule(kind, owner) {
+    cancelPending(owner)
+    if (settleMs <= 0) {
+      play(kind)
+      return
+    }
+    const timer = setTimer(() => {
+      pending.delete(owner)
+      play(kind)
+    }, settleMs)
+    pending.set(owner, timer)
+    log(`scheduled ${kind} chime in ${settleMs}ms for ${owner}`)
+  }
 
   /** Read a setting live, so volatile edits apply to the next chime. */
   function get(key) {
@@ -210,22 +284,42 @@ export function createTurnChime(config = {}, deps = {}) {
 
   function handle(session, event) {
     if (!event || typeof event.type !== 'string') return
+    // Job lifecycle is tracked for every session, including subagents.
+    if (trackJob(session, event)) return
+
+    const id = sessionId(session)
+    if (event.type === 'session/disposed') {
+      if (id) {
+        jobs.delete(id)
+        cancelPending(id)
+      }
+      return
+    }
     // Child sessions of a subagent / agent team stay silent; only the
     // conversation the user is looking at should chime.
     if (session?.header?.origin === 'subagent') return
 
     if (event.type === 'turn/start') {
+      // A new turn means the previous one did not really end the conversation
+      // (queued input, job wake-up, steering): drop the pending chime.
+      cancelPending(id)
       if (get('playOnStart')) play('start')
       return
     }
     if (event.type !== 'turn/end') return
 
     const kind = reasonKind(event.data?.reason)
-    if (kind === 'completed' || kind === 'max-tokens') {
-      play('end')
-    } else if (kind === 'error') {
-      if (get('playOnError')) play('error')
+    const wantsSound = kind === 'completed' || kind === 'max-tokens' || (kind === 'error' && get('playOnError'))
+    if (!wantsSound) return
+
+    // The agent wakes up when a background job finishes and keeps working, so
+    // this turn boundary is not the end of the conversation.
+    if (outstanding(id) > 0) {
+      log(`skipped: ${outstanding(id)} background job(s) still running for ${id}`)
+      return
     }
+
+    schedule(kind === 'error' ? 'error' : 'end', id)
     // 'aborted' (user pressed stop), 'blocked', 'interrupted' and 'forked'
     // stay silent on purpose.
   }

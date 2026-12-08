@@ -32,6 +32,12 @@ function chimeFixture(config = {}, deps = {}) {
     spawn: fake.spawn,
     existsSync: () => true,
     now: () => 1_000,
+    // Run scheduled chimes immediately unless a test injects its own clock.
+    setTimeout: (fn) => {
+      fn()
+      return 0
+    },
+    clearTimeout: () => {},
     log: (line) => logs.push(line),
     ...deps,
   })
@@ -180,4 +186,59 @@ test('apply registers the preview route and it validates its input', async () =>
 
   const bad = await routes[0].resource(new Request('http://127.0.0.1/turn-chime/preview?sound=../../evil&volume=0.5'))
   assert.equal(bad.status, 400)
+})
+
+test('a running background job keeps the chime quiet until the conversation continues', () => {
+  let clock = 0
+  const { controller, calls } = chimeFixture({}, { now: () => (clock += 1_000) })
+  controller.handle(mainSession, { type: 'job/registered', data: { jobId: 'j1', owner: 's1' } })
+  controller.handle(mainSession, endEvent({ kind: 'completed' }))
+  assert.equal(calls.length, 0)
+
+  controller.handle(mainSession, { type: 'job/settled', data: { jobId: 'j1', owner: 's1' } })
+  controller.handle(mainSession, endEvent({ kind: 'completed' }))
+  assert.equal(calls.length, 1)
+})
+
+test('a new turn cancels the pending chime instead of playing late', () => {
+  const timers = []
+  const cancelled = new Set()
+  const { controller, calls } = chimeFixture({}, {
+    setTimeout: (fn, ms) => {
+      const ref = { fn, ms, active: true }
+      timers.push(ref)
+      return ref
+    },
+    clearTimeout: (ref) => {
+      if (ref && typeof ref === 'object') {
+        ref.active = false
+        cancelled.add(ref)
+      }
+    },
+  })
+
+  controller.handle(mainSession, endEvent({ kind: 'completed' }))
+  assert.equal(timers.length, 1)
+  assert.equal(timers[0].ms, 800)
+  assert.equal(calls.length, 0)
+
+  controller.handle(mainSession, { type: 'turn/start', data: { turn: 2 } })
+  for (const timer of timers) if (timer.active) timer.fn()
+  assert.equal(calls.length, 0)
+  assert.equal(cancelled.size, 1)
+})
+
+test('the chime waits for the settle window before playing', () => {
+  const timers = []
+  const { controller, calls } = chimeFixture({}, {
+    setTimeout: (fn, ms) => {
+      timers.push({ fn, ms })
+      return timers.length
+    },
+    clearTimeout: () => {},
+  })
+  controller.handle(mainSession, endEvent({ kind: 'completed' }))
+  assert.equal(calls.length, 0)
+  timers[0].fn()
+  assert.equal(calls.length, 1)
 })

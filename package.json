@@ -1,7 +1,7 @@
 {
   "name": "@local/turn-chime",
-  "version": "1.4.1",
-  "description": "Play a macOS chime when a DeepSeek Harness conversation turn finishes, with sound, volume and delay editable in the plugin settings.",
+  "version": "1.5.0",
+  "description": "Play a macOS chime when a DeepSeek Harness conversation really finishes — background jobs are awaited, sound/volume/gap are editable in the plugin settings.",
   "type": "module",
   "main": "index.js",
   "license": "MIT",
