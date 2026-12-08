@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
-import { apply, createTurnChime } from '../index.js'
+import {
+  apply, createTurnChime, readSettingsFile, sanitizeSettings, writeSettingsFile,
+} from '../index.js'
 
 const GLASS = '/System/Library/Sounds/Glass.aiff'
 const BASSO = '/System/Library/Sounds/Basso.aiff'
@@ -39,6 +44,8 @@ function chimeFixture(config = {}, deps = {}) {
     },
     clearTimeout: () => {},
     log: (line) => logs.push(line),
+    // Never read the real user store from unit tests.
+    readSettings: () => ({}),
     ...deps,
   })
   return { controller, calls: fake.calls, logs }
@@ -177,15 +184,104 @@ test('apply registers the preview route and it validates its input', async () =>
     effect: (fn) => fn(),
   }
   apply(ctx, { command: '/opt/bin/play' })
-  assert.equal(routes.length, 1)
-  assert.equal(routes[0].kind, 'exact')
-  assert.equal(routes[0].path, '/turn-chime/preview')
+  assert.equal(routes.length, 2)
+  const preview = routes.find((route) => route.path === '/turn-chime/preview')
+  assert.equal(preview.kind, 'exact')
 
-  const ok = await routes[0].resource(new Request('http://127.0.0.1/turn-chime/preview?sound=Glass&volume=0.5'))
+  const ok = await preview.resource(new Request('http://127.0.0.1/turn-chime/preview?sound=Glass&volume=0.5'))
   assert.equal(ok.status, 204)
 
-  const bad = await routes[0].resource(new Request('http://127.0.0.1/turn-chime/preview?sound=../../evil&volume=0.5'))
+  const bad = await preview.resource(new Request('http://127.0.0.1/turn-chime/preview?sound=../../evil&volume=0.5'))
   assert.equal(bad.status, 400)
+})
+
+test('the config route reports the effective settings and refuses cross-site calls', async () => {
+  const routes = []
+  const ctx = {
+    on: () => {},
+    get: (name) => (name === 'webServer' ? {
+      register: (route) => { routes.push(route); return () => {} },
+    } : undefined),
+    effect: (fn) => fn(),
+  }
+  apply(ctx, { sound: 'Hero' })
+  const route = routes.find((candidate) => candidate.path === '/turn-chime/config')
+  assert.ok(route)
+  assert.equal(typeof route.handler, 'function')
+
+  const fakeResponse = () => ({
+    status: 0,
+    headers: {},
+    body: '',
+    writeHead(status, headers) { this.status = status; Object.assign(this.headers, headers ?? {}) },
+    end(body) { this.body = body ?? '' },
+  })
+  const fakeRequest = (method, headers = {}, body = '') => ({
+    method,
+    headers,
+    async *[Symbol.asyncIterator]() { if (body.length > 0) yield Buffer.from(body) },
+  })
+
+  const got = fakeResponse()
+  await route.handler(fakeRequest('GET'), got)
+  assert.equal(got.status, 200)
+  const body = JSON.parse(got.body)
+  assert.equal(body.ok, true)
+  assert.equal(body.config.sound, 'Hero')
+
+  const forbidden = fakeResponse()
+  await route.handler(fakeRequest('GET', { 'sec-fetch-site': 'cross-site' }), forbidden)
+  assert.equal(forbidden.status, 403)
+
+  const wrongType = fakeResponse()
+  await route.handler(fakeRequest('POST', { 'content-type': 'text/plain' }, '{}'), wrongType)
+  assert.equal(wrongType.status, 400)
+
+  const badJson = fakeResponse()
+  await route.handler(fakeRequest('POST', { 'content-type': 'application/json' }, '{nope'), badJson)
+  assert.equal(badJson.status, 400)
+})
+
+test('sanitizeSettings accepts editable fields and rejects junk', () => {
+  const good = sanitizeSettings({ sound: 'Ping', volume: 1.234, cooldownMs: 2000.6, enabled: false })
+  assert.equal(good.ok, true)
+  assert.deepEqual(good.value, { enabled: false, sound: 'Ping', volume: 1.23, cooldownMs: 2001 })
+
+  assert.equal(sanitizeSettings({ sound: 'NotASound' }).ok, false)
+  assert.equal(sanitizeSettings({ volume: 5 }).ok, false)
+  assert.equal(sanitizeSettings({ enabled: 'yes' }).ok, false)
+  assert.equal(sanitizeSettings({}).ok, false)
+  assert.equal(sanitizeSettings(null).ok, false)
+})
+
+test('the settings store round-trips and merges patches', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'turn-chime-'))
+  const file = join(directory, 'settings.json')
+  try {
+    assert.deepEqual(readSettingsFile(file), {})
+    writeSettingsFile({ sound: 'Ping', volume: 0.5 }, file)
+    writeSettingsFile({ enabled: false }, file)
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), {
+      sound: 'Ping', volume: 0.5, enabled: false,
+    })
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('saved settings override the row config and the defaults', () => {
+  let saved = { enabled: false }
+  const { controller, calls } = chimeFixture({ enabled: true, sound: 'Glass' }, {
+    readSettings: () => saved,
+  })
+  controller.handle(mainSession, endEvent({ kind: 'completed' }))
+  assert.equal(calls.length, 0)
+
+  saved = { enabled: true, sound: 'Hero' }
+  controller.refresh()
+  controller.handle(mainSession, endEvent({ kind: 'completed' }))
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0].args, ['-v', '0.7', '/System/Library/Sounds/Hero.aiff'])
 })
 
 test('a running background job keeps the chime quiet until the conversation continues', () => {

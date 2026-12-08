@@ -1,9 +1,9 @@
 /**
  * turn-chime — client half.
  *
- * The row's settings page in Settings → Plugins. Every field maps to a volatile
- * field of the plugin Config, so saving takes effect on the next chime without
- * restarting the plugin row.
+ * The row's settings page in Settings → Plugins. The form reads and writes the
+ * plugin's own settings store (~/.dsh/turn-chime.json) over a same-origin route,
+ * so a save takes effect on the next chime without restarting the row.
  */
 window.__ModuleLoader__.load({
   id: '@local/turn-chime',
@@ -11,61 +11,64 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
 
-    /** Package name, and the Host entry id whose volatile Config this form edits. */
     const PACKAGE = '@local/turn-chime'
     const ROW_ID = 'turn-chime'
-    /**
-     * The settings service may serve the Config under the plugin row id or the
-     * composed entry id, depending on how the bundle is installed. Accept both
-     * and use whichever one is actually writable.
-     */
-    const CANDIDATE_NAMESPACES = [ROW_ID, 'include:turn-chime']
     /** Key the Plugins page looks up for this row's configuration page. */
     const KEY = `${PACKAGE}#${ROW_ID}`
-
-    /** The client context captured in apply, so the page can fetch its own form. */
-    let pluginContext = null
+    /** Same-origin route implemented by index.js (GET + POST). */
+    const CONFIG_URL = '/turn-chime/config'
 
     /**
-     * The page may render with a Host-provided form (the row page passes one)
-     * or without (the bundle's config section passes none). In the second case
-     * read the volatile Config form directly from the settings service.
+     * The form talks to the plugin's own route instead of a host-projected config
+     * schema. That keeps the settings page working on every start, whether or not
+     * the host decides to expose this row's Config.
      */
-    function usePageForm(external) {
-      const [, bump] = React.useState(0)
-      const controllers = external === undefined && pluginContext !== null
-        ? CANDIDATE_NAMESPACES.map((namespace) => {
-          try {
-            const form = pluginContext.configForms.get(namespace)
-            return form !== null && typeof form === 'object' && typeof form.getSnapshot === 'function' ? form : null
-          } catch {
-            return null
+    function usePageForm() {
+      const [state, setState] = React.useState({ status: 'loading', writable: false })
+
+      const load = React.useCallback(async () => {
+        try {
+          const response = await fetch(CONFIG_URL, { headers: { accept: 'application/json' } })
+          const body = await response.json().catch(() => null)
+          if (!response.ok || body === null || body.ok !== true) {
+            throw new Error(body?.error ?? `HTTP ${response.status}`)
           }
-        }).filter(Boolean)
-        : null
+          setState({ status: 'ready', value: body.config, revision: 0, writable: true })
+        } catch (error) {
+          setState({ status: 'unavailable', error: error instanceof Error ? error.message : String(error) })
+        }
+      }, [])
+
       React.useEffect(() => {
-        if (controllers === null) return undefined
-        const offs = controllers.map((controller) => controller.subscribe(() => bump((n) => n + 1)))
-        return () => { for (const off of offs) off() }
-      }, [external, pluginContext])
-      if (external !== undefined) return external
-      if (controllers === null || controllers.length === 0) return undefined
-      let best = controllers[0]
-      let bestScore = -1
-      for (const controller of controllers) {
-        const snapshot = controller.getSnapshot()
-        const score = snapshot.status === 'ready' && snapshot.writable === true
-          ? 3
-          : snapshot.status === 'loading' ? 2 : 1
-        if (score > bestScore) {
-          best = controller
-          bestScore = score
+        void load()
+      }, [load])
+
+      const mutate = async (ops) => {
+        const patch = {}
+        for (const op of ops) {
+          if (op.op === 'set' && Array.isArray(op.path) && op.path.length === 1) {
+            patch[op.path[0]] = op.value
+          }
+        }
+        try {
+          const response = await fetch(CONFIG_URL, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(patch),
+          })
+          const body = await response.json().catch(() => null)
+          if (!response.ok || body === null || body.ok !== true) {
+            throw new Error(body?.error ?? `HTTP ${response.status}`)
+          }
+          setState({ status: 'ready', value: body.config, revision: 0, writable: true })
+          return true
+        } catch (error) {
+          // Keep the draft: the page shows the error and the user can retry.
+          throw error
         }
       }
-      return {
-        state: best.getSnapshot(),
-        mutate: (ops, revision) => best.mutate(ops, revision),
-      }
+
+      return { state, mutate }
     }
 
     const DEFAULTS = {
@@ -107,8 +110,7 @@ window.__ModuleLoader__.load({
       previewFailed: '试听失败：宿主没有播放这个声音',
       rejected: '保存未生效：宿主拒绝了本次修改，请刷新后重试',
       loading: '正在加载设置…',
-      missing: '该行没有配置表单：请确认「完成提示音」已启用，然后重新加载页面。',
-      readOnly: '当前配置无法在界面中修改（宿主未提供可写表单）。',
+      unavailable: '无法读取插件设置：插件后端没有响应，请确认「完成提示音」仍在运行，然后刷新页面。',
       footer: '声音来自 macOS 自带音效；子代理会话、主动中止或被拦下的回合不会响。',
     } : {
       heading: 'Chime settings',
@@ -132,8 +134,7 @@ window.__ModuleLoader__.load({
       previewFailed: 'Preview failed: the host could not play this sound',
       rejected: 'Not saved: the host rejected this change. Refresh and try again.',
       loading: 'Loading settings…',
-      missing: 'This row has no configuration form. Check that Turn Chime is enabled, then reload the page.',
-      readOnly: 'These settings cannot be edited here (the host did not provide a writable form).',
+      unavailable: 'Could not read the plugin settings: the plugin backend did not respond. Check that Turn Chime is still running, then reload the page.',
       footer: 'Sounds come from the macOS system library. Subagent turns, turns you abort, and blocked turns stay silent.',
     }
 
@@ -235,20 +236,18 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = React.useState(false)
       const [status, setStatus] = React.useState(null)
       const [previewing, setPreviewing] = React.useState(null)
-      const form = usePageForm(props.form)
+      const form = usePageForm()
 
       if (props.view === 'summary') {
         return h('span', {}, TEXT.summary)
-      }
-      if (form === undefined) {
-        return h('p', { style: css.note }, TEXT.missing)
       }
       const state = form.state
       if (state.status === 'loading') {
         return h('p', { style: css.note }, TEXT.loading)
       }
-      if (state.status === 'unavailable' || state.writable !== true) {
-        return h('p', { style: css.note }, TEXT.readOnly)
+      if (state.status !== 'ready' || state.writable !== true) {
+        const detail = typeof state.error === 'string' && state.error.length > 0 ? `（${state.error}）` : ''
+        return h('p', { style: css.statusError }, `${TEXT.unavailable}${detail}`)
       }
 
       const resolveDraft = (value) => {
@@ -301,15 +300,12 @@ window.__ModuleLoader__.load({
         setStatus(null)
         try {
           const ops = Object.entries(draft).map(([key, value]) => ({ op: 'set', path: [key], value }))
-          const accepted = await form.mutate(ops, state.revision)
-          if (accepted === false) {
-            setStatus({ ok: false, text: TEXT.rejected })
-            return
-          }
+          await form.mutate(ops)
           setDraft(null)
           setStatus({ ok: true, text: TEXT.saved })
         } catch (error) {
-          setStatus({ ok: false, text: error instanceof Error ? error.message : String(error) })
+          const detail = error instanceof Error ? error.message : String(error)
+          setStatus({ ok: false, text: `${TEXT.rejected}（${detail}）` })
         } finally {
           setBusy(false)
         }
@@ -439,9 +435,8 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'configForms'],
+      inject: ['slots'],
       apply(ctx) {
-        pluginContext = ctx
         ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
           name: 'plugins.bundle.config',
           key: PACKAGE,

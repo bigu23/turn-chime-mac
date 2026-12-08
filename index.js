@@ -12,10 +12,10 @@
  */
 
 import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { platform } from 'node:os'
 
 export const name = 'turn-chime'
@@ -61,6 +61,90 @@ export const defaults = {
 }
 
 /**
+ * Where the settings form stores what the user saves. This is the source of
+ * truth for every editable field; the Cordis row config only fills fields the
+ * user has not overridden, and {@link defaults} covers the rest. Keeping the
+ * store in this plugin means the form works even when the host decides not to
+ * project the row's Config schema.
+ */
+const SETTINGS_FILE = join(homedir(), '.dsh', 'turn-chime.json')
+
+/** Fields the settings form may write; `command` and `debug` stay patch-only. */
+export const EDITABLE_KEYS = [
+  'enabled', 'sound', 'volume', 'playOnStart', 'startSound', 'playOnError', 'errorSound', 'cooldownMs',
+]
+
+/** Read the saved settings; anything unreadable counts as "no overrides". */
+export function readSettingsFile(file = SETTINGS_FILE) {
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'))
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+/**
+ * Validate a partial settings patch. Returns `{ ok: true, value }` with the
+ * normalized fields, or `{ ok: false, error }` for the route to report.
+ */
+export function sanitizeSettings(input) {
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+    return { ok: false, error: 'settings must be a JSON object' }
+  }
+  const value = {}
+  for (const key of EDITABLE_KEYS) {
+    if (!Object.hasOwn(input, key)) continue
+    const candidate = input[key]
+    switch (key) {
+      case 'enabled':
+      case 'playOnStart':
+      case 'playOnError':
+        if (typeof candidate !== 'boolean') return { ok: false, error: `${key} must be a boolean` }
+        value[key] = candidate
+        break
+      case 'volume': {
+        const volume = Number(candidate)
+        if (!Number.isFinite(volume) || volume < 0 || volume > 2) {
+          return { ok: false, error: 'volume must be a number between 0 and 2' }
+        }
+        value.volume = Math.round(volume * 100) / 100
+        break
+      }
+      case 'cooldownMs': {
+        const cooldown = Number(candidate)
+        if (!Number.isFinite(cooldown) || cooldown < 0 || cooldown > 60000) {
+          return { ok: false, error: 'cooldownMs must be a number between 0 and 60000' }
+        }
+        value.cooldownMs = Math.round(cooldown)
+        break
+      }
+      default: {
+        if (typeof candidate !== 'string' || candidate.length === 0 || candidate.length > 512) {
+          return { ok: false, error: `${key} must be a non-empty string (max 512 characters)` }
+        }
+        if (!SOUNDS.includes(candidate) && !candidate.startsWith('/')) {
+          return { ok: false, error: `unknown sound: ${candidate}` }
+        }
+        value[key] = candidate
+      }
+    }
+  }
+  if (Object.keys(value).length === 0) return { ok: false, error: 'no editable field in request' }
+  return { ok: true, value }
+}
+
+/** Merge a validated patch into the store and write it atomically. */
+export function writeSettingsFile(patch, file = SETTINGS_FILE) {
+  const merged = { ...readSettingsFile(file), ...patch }
+  mkdirSync(dirname(file), { recursive: true })
+  const temporary = `${file}.tmp-${process.pid}`
+  writeFileSync(temporary, `${JSON.stringify(merged, null, 2)}\n`, 'utf8')
+  renameSync(temporary, file)
+  return merged
+}
+
+/**
  * Load the schemastery that the running DSH installs. A local linked bundle has
  * no `node_modules` of its own, so resolve from the profile (or the installed
  * harness) instead of this file's directory.
@@ -85,10 +169,12 @@ function loadSchemastery() {
 const schema = loadSchemastery()
 
 /**
- * Settings schema for the Plugins page. Every field is volatile, so saving the
- * form updates the running row without a restart. Exported only when the
- * harness schemastery is resolvable; the plugin still works without it.
+ * Settings schema for the Plugins page. It is still exported when the harness
+ * schemastery resolves, but the settings form no longer depends on it: the form
+ * reads and writes {@link SETTINGS_FILE} through the routes below, so it works
+ * the same whether or not the host projects a config schema for this row.
  */
+
 export const Config = schema === undefined
   ? undefined
   : schema.object({
@@ -140,6 +226,9 @@ export function createTurnChime(config = {}, deps = {}) {
   const setTimer = deps.setTimeout ?? setTimeout
   const clearTimer = deps.clearTimeout ?? clearTimeout
   const settleMs = Number.isFinite(deps.settleMs) ? deps.settleMs : SETTLE_MS
+  const readSettings = deps.readSettings ?? readSettingsFile
+  /** Saved overrides from the settings form; re-read when the form saves. */
+  let saved = readSettings()
 
   /** Background jobs still running per session; a turn that ends under one of
    *  them is not the end of the conversation. */
@@ -203,8 +292,10 @@ export function createTurnChime(config = {}, deps = {}) {
     log(`scheduled ${kind} chime in ${settleMs}ms for ${owner}`)
   }
 
-  /** Read a setting live, so volatile edits apply to the next chime. */
+  /** Read a setting live: saved form values win over row config and defaults. */
   function get(key) {
+    const overridden = unwrap(saved?.[key])
+    if (overridden !== undefined) return overridden
     const value = unwrap(config?.[key])
     return value === undefined ? defaults[key] : value
   }
@@ -329,6 +420,12 @@ export function createTurnChime(config = {}, deps = {}) {
     return Object.fromEntries(Object.keys(defaults).map((key) => [key, get(key)]))
   }
 
+  /** Re-read saved overrides; the settings route calls this after a write. */
+  function refresh() {
+    saved = readSettings()
+    return options()
+  }
+
   return {
     get options() {
       return options()
@@ -336,6 +433,7 @@ export function createTurnChime(config = {}, deps = {}) {
     handle,
     play,
     preview,
+    refresh,
     get current() {
       return current
     },
@@ -345,15 +443,26 @@ export function createTurnChime(config = {}, deps = {}) {
   }
 }
 
+/** The routes bypass the web auth gate, so refuse obvious cross-site calls. */
+function headerOf(request, name) {
+  const headers = request?.headers
+  if (!headers) return null
+  if (typeof headers.get === 'function') return headers.get(name)
+  return headers[name] ?? headers[name.toLowerCase()] ?? null
+}
+
+function crossSite(request) {
+  const site = headerOf(request, 'sec-fetch-site')
+  return site !== null && site !== 'same-origin' && site !== 'same-site' && site !== 'none'
+}
+
 /**
  * Parse the preview button's request and play one sound through the Host.
  * The browser cannot play a `file://` URL, so the settings page asks the Host
  * to run the same player the chime would run.
  */
 async function handlePreview(chime, request) {
-  // The route bypasses the web auth gate, so refuse obvious cross-site calls.
-  const site = request.headers.get('sec-fetch-site')
-  if (site !== null && site !== 'same-origin' && site !== 'same-site' && site !== 'none') {
+  if (crossSite(request)) {
     return new Response('forbidden', { status: 403 })
   }
   let url
@@ -372,6 +481,73 @@ async function handlePreview(chime, request) {
   return new Response(null, { status: played ? 204 : 503 })
 }
 
+/** Read and write the settings form's store over the same-origin route. */
+function sendJson(response, status, body) {
+  const text = JSON.stringify(body)
+  response.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'content-length': Buffer.byteLength(text),
+  })
+  response.end(text)
+}
+
+async function handleConfig(chime, request, response) {
+  if (crossSite(request)) {
+    response.writeHead(403)
+    response.end('forbidden')
+    return
+  }
+  if (request.method === 'GET') {
+    sendJson(response, 200, { ok: true, config: chime.options })
+    return
+  }
+  if (request.method !== 'POST') {
+    response.writeHead(405, { allow: 'GET, POST' })
+    response.end()
+    return
+  }
+  const contentType = request.headers['content-type'] ?? ''
+  if (!/^application\/json\b/i.test(contentType)) {
+    sendJson(response, 400, { ok: false, error: 'content-type must be application/json' })
+    return
+  }
+  const chunks = []
+  let size = 0
+  try {
+    for await (const chunk of request) {
+      size += chunk.length
+      if (size > 16_384) {
+        sendJson(response, 413, { ok: false, error: 'request body too large' })
+        return
+      }
+      chunks.push(chunk)
+    }
+  } catch {
+    sendJson(response, 400, { ok: false, error: 'could not read request body' })
+    return
+  }
+  let parsed
+  try {
+    parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  } catch {
+    sendJson(response, 400, { ok: false, error: 'body is not valid JSON' })
+    return
+  }
+  const result = sanitizeSettings(parsed)
+  if (!result.ok) {
+    sendJson(response, 400, result)
+    return
+  }
+  try {
+    writeSettingsFile(result.value)
+  } catch (error) {
+    sendJson(response, 500, { ok: false, error: `could not save settings: ${error?.message ?? error}` })
+    return
+  }
+  sendJson(response, 200, { ok: true, config: chime.refresh() })
+}
+
 /** Bundle entry point: DSH calls this once the plugin row is loaded. */
 export function apply(ctx, config = {}) {
   const chime = createTurnChime(config)
@@ -384,13 +560,19 @@ export function apply(ctx, config = {}) {
     }
   })
 
-  // Same-origin endpoint for the 试听 button on the settings form.
   const webServer = ctx.get('webServer')
   if (webServer) {
+    // Same-origin endpoints for the settings form: preview one sound, and
+    // read/save the settings store this plugin owns.
     ctx.effect(() => webServer.register({
       kind: 'exact',
       path: '/turn-chime/preview',
       resource: (request) => handlePreview(chime, request),
+    }))
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
+      path: '/turn-chime/config',
+      handler: (request, response) => handleConfig(chime, request, response),
     }))
   }
 }
