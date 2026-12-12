@@ -26,22 +26,37 @@ window.__ModuleLoader__.load({
     function usePageForm() {
       const [state, setState] = React.useState({ status: 'loading', writable: false })
 
-      const load = React.useCallback(async () => {
-        try {
-          const response = await fetch(CONFIG_URL, { headers: { accept: 'application/json' } })
-          const body = await response.json().catch(() => null)
-          if (!response.ok || body === null || body.ok !== true) {
-            throw new Error(body?.error ?? `HTTP ${response.status}`)
-          }
-          setState({ status: 'ready', value: body.config, revision: 0, writable: true })
-        } catch (error) {
-          setState({ status: 'unavailable', error: error instanceof Error ? error.message : String(error) })
-        }
-      }, [])
+      // The Host may still be booting when this page opens: retry a few times
+      // before telling the user the route is missing for good.
+      const [attempt, setAttempt] = React.useState(0)
 
       React.useEffect(() => {
+        let cancelled = false
+        let timer
+
+        const load = async () => {
+          try {
+            const response = await fetch(CONFIG_URL, { headers: { accept: 'application/json' } })
+            const body = await response.json().catch(() => null)
+            if (!response.ok || body === null || body.ok !== true) {
+              throw new Error(body?.error ?? `HTTP ${response.status}`)
+            }
+            if (!cancelled) setState({ status: 'ready', value: body.config, revision: 0, writable: true })
+          } catch (error) {
+            if (cancelled) return
+            setState({ status: 'unavailable', error: error instanceof Error ? error.message : String(error) })
+            if (attempt < 4) {
+              timer = setTimeout(() => setAttempt((count) => count + 1), 1500)
+            }
+          }
+        }
+
         void load()
-      }, [load])
+        return () => {
+          cancelled = true
+          clearTimeout(timer)
+        }
+      }, [attempt])
 
       const mutate = async (ops) => {
         const patch = {}
