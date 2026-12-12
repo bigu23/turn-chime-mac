@@ -549,8 +549,8 @@ async function handleConfig(chime, request, response) {
 }
 
 /** Bundle entry point: DSH calls this once the plugin row is loaded. */
-export function apply(ctx, config = {}) {
-  const chime = createTurnChime(config)
+export function apply(ctx, config = {}, deps = {}) {
+  const chime = createTurnChime(config, deps)
   ctx.on('session/event', (session, event) => {
     try {
       chime.handle(session, event)
@@ -560,19 +560,20 @@ export function apply(ctx, config = {}) {
     }
   })
 
-  const webServer = ctx.get('webServer')
-  if (webServer) {
+  // The web server may still be loading when this plugin is applied during a
+  // cold boot, so wait for the service instead of probing once and giving up.
+  ctx.inject(['webServer'], (webCtx) => {
     // Same-origin endpoints for the settings form: preview one sound, and
     // read/save the settings store this plugin owns.
-    ctx.effect(() => webServer.register({
+    webCtx.effect(() => webCtx.webServer.register({
       kind: 'exact',
       path: '/turn-chime/preview',
       resource: (request) => handlePreview(chime, request),
     }))
-    ctx.effect(() => webServer.register({
+    webCtx.effect(() => webCtx.webServer.register({
       kind: 'exact',
       path: '/turn-chime/config',
       handler: (request, response) => handleConfig(chime, request, response),
     }))
-  }
+  })
 }

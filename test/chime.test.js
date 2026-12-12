@@ -164,6 +164,7 @@ test('apply registers a session/event listener that drives the chime', () => {
   const ctx = {
     on: (name, listener) => listeners.push({ name, listener }),
     get: () => undefined,
+    inject: () => {},
     effect: (fn) => fn(),
   }
   apply(ctx, { debug: true })
@@ -174,6 +175,25 @@ test('apply registers a session/event listener that drives the chime', () => {
   assert.doesNotThrow(() => listeners[0].listener(undefined, undefined))
 })
 
+test('apply waits for the web server instead of giving up when it is not ready yet', () => {
+  const routes = []
+  let whenReady
+  const ctx = {
+    on: () => {},
+    get: () => undefined,
+    inject: (deps, callback) => { whenReady = callback },
+    effect: (fn) => fn(),
+  }
+  apply(ctx, {}, { readSettings: () => ({}) })
+  assert.equal(routes.length, 0)
+  whenReady({
+    webServer: { register: (route) => { routes.push(route); return () => {} } },
+    effect: (fn) => fn(),
+  })
+  assert.equal(routes.length, 2)
+  assert.ok(routes.some((route) => route.path === '/turn-chime/config'))
+})
+
 test('apply registers the preview route and it validates its input', async () => {
   const routes = []
   const ctx = {
@@ -181,9 +201,10 @@ test('apply registers the preview route and it validates its input', async () =>
     get: (name) => (name === 'webServer' ? {
       register: (route) => { routes.push(route); return () => {} },
     } : undefined),
+    inject: (deps, callback) => callback({ webServer: ctx.get('webServer'), effect: ctx.effect }),
     effect: (fn) => fn(),
   }
-  apply(ctx, { command: '/opt/bin/play' })
+  apply(ctx, { command: '/opt/bin/play' }, { readSettings: () => ({}) })
   assert.equal(routes.length, 2)
   const preview = routes.find((route) => route.path === '/turn-chime/preview')
   assert.equal(preview.kind, 'exact')
@@ -202,9 +223,10 @@ test('the config route reports the effective settings and refuses cross-site cal
     get: (name) => (name === 'webServer' ? {
       register: (route) => { routes.push(route); return () => {} },
     } : undefined),
+    inject: (deps, callback) => callback({ webServer: ctx.get('webServer'), effect: ctx.effect }),
     effect: (fn) => fn(),
   }
-  apply(ctx, { sound: 'Hero' })
+  apply(ctx, { sound: 'Hero' }, { readSettings: () => ({}) })
   const route = routes.find((candidate) => candidate.path === '/turn-chime/config')
   assert.ok(route)
   assert.equal(typeof route.handler, 'function')
